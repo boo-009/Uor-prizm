@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Prism AR</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#061014;color:#eafcff;font:14px system-ui,sans-serif}
+video,#o{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;touch-action:none}
+.bar{position:fixed;left:8px;right:8px;background:rgba(6,16,20,.8);border-radius:14px;padding:8px}
+#hud{top:calc(8px + env(safe-area-inset-top))}
+#ctl{bottom:calc(8px + env(safe-area-inset-bottom));display:flex;gap:6px}
+.row{display:flex;justify-content:space-around;align-items:center;gap:6px}
+.row b{font-size:22px;font-variant-numeric:tabular-nums}
+.badge{font-size:12px;padding:3px 8px;border-radius:99px;border:1px solid #ffb347;color:#ffb347}
+.ok{border-color:#39ff88;color:#39ff88}
+#msg{text-align:center;font-size:12px;margin-top:6px}
+button,select{flex:1;min-height:44px;border:0;border-radius:10px;background:#16323b;color:#eafcff;font:600 14px system-ui}
+button.on{background:#00e5ff;color:#04222a}
+#start{display:none;position:fixed;top:50%;left:20%;width:60%}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="o"></canvas>
+<div class="bar" id="hud">
+  <div class="row"><span>i <b id="vi">–</b></span><span>e <b id="ve">–</b></span><span>δ <b id="vd">–</b></span></div>
+  <div class="row" style="margin-top:6px"><span class="badge" id="bp">Prism: SEARCHING</span><span class="badge" id="bn">Pins: 0/2</span></div>
+  <div id="msg">Loading vision engine…</div>
+</div>
+<button id="start">Start Camera</button>
+<div class="bar" id="ctl">
+  <button id="freeze">Freeze</button>
+  <button id="tapBtn">Tap override</button>
+  <select id="mu" aria-label="Refractive index"><option value="1.5">μ 1.50</option><option value="1.52">μ 1.52</option><option value="1.65">μ 1.65</option></select>
+</div>
+<script>
+const $=id=>document.getElementById(id), video=$('v'), ov=$('o'), g=ov.getContext('2d');
+const pc=document.createElement('canvas'), pg=pc.getContext('2d',{willReadFrequently:true});
+let W=0,H=0,ready=false,frozen=false,tap=null,cvError='',camError='';
+let state={T:null,pins:null,count:0};
+
+/* vector maths */
+const sub=(a,b)=>({x:a.x-b.x,y:a.y-b.y}), add=(a,b,k=1)=>({x:a.x+b.x*k,y:a.y+b.y*k});
+const dot=(a,b)=>a.x*b.x+a.y*b.y, cross=(a,b)=>a.x*b.y-a.y*b.x, len=a=>Math.hypot(a.x,a.y);
+const unit=a=>{const l=len(a)||1;return{x:a.x/l,y:a.y/l}};
+const deg=c=>Math.acos(Math.max(-1,Math.min(1,c)))*180/Math.PI;
+
+/* Ideal equilateral prism: apex, bottom-left, bottom-right.
+   Mapping the detected triangle onto it corrects mild camera tilt. */
+const IDEAL=[{x:.5,y:0},{x:0,y:.866},{x:1,y:.866}];
+function map(p,s,t){
+  const u=sub(s[1],s[0]),v=sub(s[2],s[0]),w=sub(p,s[0]),d=cross(u,v);
+  return add(add(t[0],sub(t[1],t[0]),cross(w,v)/d),sub(t[2],t[0]),cross(u,w)/d);
+}
+function hit(p,d,a,b){
+  const e=sub(b,a),den=cross(d,e);if(Math.abs(den)<1e-6)return null;
+  const t=cross(sub(a,p),e)/den,s=cross(sub(a,p),d)/den;
+  return t>0&&s>=0&&s<=1?add(p,d,t):null;
+}
+function normal(a,b,toward){
+  const n=unit({x:a.y-b.y,y:b.x-a.x});
+  return dot(n,sub(toward,a))<0?{x:-n.x,y:-n.y}:n;
+}
+function refract(d,n,eta){
+  const c=dot(d,n),k=1-eta*eta*(1-c*c);
+  return k<0?null:add({x:d.x*eta,y:d.y*eta},n,Math.sqrt(k)-eta*c);
+}
+function trace(T,pins){
+  const [A,B,C]=IDEAL;
+  let [p,q]=pins.map(x=>map(x,T,IDEAL));
+  const n1=normal(A,B,C);
+  if(dot(sub(q,p),n1)<0)[p,q]=[q,p];
+  const d=unit(sub(q,p)),Q=hit(p,d,A,B);if(!Q)return null;
+  const mu=+$('mu').value,rd=refract(d,n1,1/mu),R=hit(Q,rd,A,C);if(!R)return null;
+  const inn=normal(A,C,B),n2={x:-inn.x,y:-inn.y},ed=refract(rd,n2,mu);
+  const back=x=>map(x,IDEAL,T), out=k=>ed&&back(add(R,ed,k));
+  return {p1:back(p),p2:back(q),Q:back(Q),R:back(R),na:back(add(Q,n1,-.3)),nb:back(add(Q,n1,.2)),
+    i:deg(dot(d,n1)),e:ed&&deg(dot(ed,n2)),dev:ed&&deg(dot(d,ed)),P3:out(.4),P4:out(.8),far:out(4)};
+}
+
+/* detection */
+function findPrism(gray){
+  const b=new cv.Mat(),ed=new cv.Mat(),cs=new cv.MatVector(),h=new cv.Mat(),k=cv.Mat.ones(3,3,cv.CV_8U);
+  cv.GaussianBlur(gray,b,new cv.Size(5,5),0);
+  cv.Canny(b,ed,40,120);cv.dilate(ed,ed,k);
+  cv.findContours(ed,cs,h,cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE);
+  let best=null,bestA=W*H*.012;
+  for(let j=0;j<cs.size();j++){
+    const c=cs.get(j),hull=new cv.Mat(),ap=new cv.Mat();
+    cv.convexHull(c,hull,false,true);
+    const area=cv.contourArea(hull);
+    if(area>bestA&&area<W*H*.6&&cv.contourArea(c)>area*.8){
+      cv.approxPolyDP(hull,ap,.04*cv.arcLength(hull,true),true);
+      if(ap.rows===3){
+        const P=[0,1,2].map(n=>({x:ap.data32S[n*2],y:ap.data32S[n*2+1]}));
+        const cx=(P[0].x+P[1].x+P[2].x)/3/W,cy=(P[0].y+P[1].y+P[2].y)/3/H;
+        const equi=P.every((p,n)=>{const a=deg(dot(unit(sub(P[(n+1)%3],p)),unit(sub(P[(n+2)%3],p))));return a>42&&a<80});
+        if(equi&&cx>.2&&cx<.8&&cy>.2&&cy<.8){
+          P.sort((a,b)=>a.y-b.y);
+          const base=P.slice(1).sort((a,b)=>a.x-b.x);
+          best=[P[0],...base];bestA=area;
+        }
+      }
+    }
+    c.delete();hull.delete();ap.delete();
+  }
+  [b,ed,cs,h,k].forEach(m=>m.delete());
+  return best;
+}
+function findPins(gray,T){
+  const th=new cv.Mat(),cs=new cv.MatVector(),h=new cv.Mat();
+  cv.adaptiveThreshold(gray,th,255,cv.ADAPTIVE_THRESH_GAUSSIAN_C,cv.THRESH_BINARY_INV,41,18);
+  cv.findContours(th,cs,h,cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE);
+  const AB=sub(T[1],T[0]),side=len(AB),inside=Math.sign(cross(AB,sub(T[2],T[0])));
+  let list=[];
+  for(let j=0;j<cs.size();j++){
+    const c=cs.get(j),area=cv.contourArea(c);
+    if(area>12&&area<side*side*.02){
+      const per=cv.arcLength(c,true),s=4*Math.PI*area/(per*per),r=cv.boundingRect(c);
+      const p={x:r.x+r.width/2,y:r.y+r.height/2,s};
+      if(s>.65&&Math.sign(cross(AB,sub(p,T[0])))!==inside&&len(sub(p,T[0]))<side*3)list.push(p);
+    }
+    c.delete();
+  }
+  [th,cs,h].forEach(m=>m.delete());
+  list=list.sort((a,b)=>b.s-a.s).slice(0,14);
+  let pins=null,score=0;
+  list.forEach((a,n)=>list.slice(n+1).forEach(b=>{
+    const gap=len(sub(a,b))/side;if(gap<.15)return;
+    const t=trace(T,[a,b]),s=a.s+b.s+gap*.3;
+    if(t&&t.i>20&&t.i<75&&s>score){score=s;pins=[t.p1,t.p2]}
+  }));
+  return {pins,count:pins?2:Math.min(list.length,1)};
+}
+
+/* 5-frame moving average, holds briefly through dropouts */
+function smoother(){
+  let h=[],miss=0;
+  return pts=>{
+    if(pts){
+      if(h.length&&pts.some((p,i)=>len(sub(p,h[h.length-1][i]))>W*.12))h=[];
+      h.push(pts);if(h.length>5)h.shift();miss=0;
+    }else if(++miss>12)h=[];
+    return h.length?h[0].map((_,i)=>h.reduce((a,f)=>add(a,f[i],1/h.length),{x:0,y:0})):null;
+  };
+}
+let smoothT=smoother(),smoothP=smoother();
+
+function detect(){
+  const s=Math.max(W/video.videoWidth,H/video.videoHeight),dw=video.videoWidth*s,dh=video.videoHeight*s;
+  pg.drawImage(video,(W-dw)/2,(H-dh)/2,dw,dh);
+  const src=cv.imread(pc),gray=new cv.Mat();
+  try{
+    cv.cvtColor(src,gray,cv.COLOR_RGBA2GRAY);
+    const T=smoothT(findPrism(gray));
+    const f=T?findPins(gray,T):{pins:null,count:0};
+    const pins=T?smoothP(f.pins):null;
+    state={T,pins,count:pins?2:f.count};
+  }finally{src.delete();gray.delete()}
+}
+
+/* drawing */
+function line(a,b,color,w=3,dash=[]){
+  g.beginPath();g.moveTo(a.x,a.y);g.lineTo(b.x,b.y);g.setLineDash(dash);
+  g.strokeStyle=g.shadowColor=color;g.lineWidth=w;g.shadowBlur=10;g.stroke();
+}
+function target(p,label,color,r){
+  g.setLineDash([]);g.strokeStyle=g.fillStyle=g.shadowColor=color;g.lineWidth=2;
+  g.beginPath();g.arc(p.x,p.y,r,0,7);g.stroke();
+  line({x:p.x-r-5,y:p.y},{x:p.x+r+5,y:p.y},color,1);
+  line({x:p.x,y:p.y-r-5},{x:p.x,y:p.y+r+5},color,1);
+  g.font='bold 13px system-ui';g.fillText(label,p.x+r+3,p.y-r-3);
+}
+function render(now){
+  g.setTransform(1,0,0,1,0,0);g.clearRect(0,0,ov.width,ov.height);
+  g.setTransform(ov.width/W,0,0,ov.height/H,0,0);
+  const {T,pins,count}=state,t=T&&pins&&trace(T,pins);
+  if(T)T.forEach((p,n)=>line(p,T[(n+1)%3],'#00e5ff',3));
+  if(tap)tap.forEach(p=>target(p,'','#fff',4));
+  if(t){
+    line(t.na,t.nb,'#fff',1,[5,5]);
+    line(t.p1,t.Q,'#ffb347');line(t.Q,t.R,'#ff6ad5');
+    target(t.p1,'P1','#ffb347',8);target(t.p2,'P2','#ffb347',8);
+    if(t.far){
+      line(t.R,t.far,'#39ff14',4);
+      const r=9+3*Math.sin(now/200);
+      target(t.P3,'P3','#39ff14',r);target(t.P4,'P4','#39ff14',r);
+    }
+  }
+  const f=v=>v==null?'–':v.toFixed(1)+'°';
+  $('vi').textContent=f(t&&t.i);$('ve').textContent=f(t&&t.e);$('vd').textContent=f(t&&t.dev);
+  $('bp').textContent='Prism: '+(T?'LOCKED':'SEARCHING');$('bp').className='badge'+(T?' ok':'');
+  $('bn').textContent='Pins: '+count+'/2'+(count===2?' FOUND':'');$('bn').className='badge'+(count===2?' ok':'');
+  $('msg').textContent=camError||cvError||(!ready?'Loading vision engine…':
+    tap&&tap.length<5?'Tap: '+['apex','bottom-left corner','bottom-right corner','pin 1','pin 2'][tap.length]:
+    t&&!t.far?'Total internal reflection: increase angle i':
+    frozen?'Locked. Keep the phone still and place P3, P4':
+    !T?'Look straight down, prism apex toward the top':
+    !t?'Put two pins left of the prism, aimed at its left face':'Press Freeze, then place P3 and P4');
+}
+
+function resize(){
+  const cw=ov.clientWidth,ch=ov.clientHeight,k=720/Math.max(cw,ch);
+  const w=Math.round(cw*k),h=Math.round(ch*k);
+  if(w===W&&h===H)return;
+  W=pc.width=w;H=pc.height=h;
+  const d=devicePixelRatio||1;ov.width=cw*d;ov.height=ch*d;
+  state={T:null,pins:null,count:0};tap=null;frozen=false;
+  smoothT=smoother();smoothP=smoother();
+  $('freeze').className=$('tapBtn').className='';
+}
+function loop(now){
+  requestAnimationFrame(loop);
+  resize();
+  if(ready&&!frozen&&!tap&&video.readyState>=2){
+    try{detect()}catch(err){cvError='Vision error: '+(err.message||err)}
+  }
+  render(now);
+}
+
+/* controls */
+$('freeze').onclick=e=>{frozen=!frozen;e.target.classList.toggle('on',frozen)};
+$('tapBtn').onclick=e=>{
+  if(tap){tap=null;state={T:null,pins:null,count:0}}
+  else{tap=state.T?[...state.T]:[];state={T:state.T,pins:null,count:0}}
+  e.target.classList.toggle('on',!!tap);
+};
+ov.onpointerdown=e=>{
+  if(!tap||tap.length>=5)return;
+  tap.push({x:e.clientX/ov.clientWidth*W,y:e.clientY/ov.clientHeight*H});
+  state={T:tap.length>=3?tap.slice(0,3):null,pins:tap.length===5?tap.slice(3):null,count:Math.max(0,tap.length-3)};
+};
+async function startCamera(){
+  try{
+    video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+    await video.play();camError='';$('start').style.display='none';
+  }catch(err){
+    camError='Camera not started. Open over HTTPS, allow camera, then tap Start.';
+    $('start').style.display='block';
+  }
+}
+$('start').onclick=startCamera;
+
+async function waitCV(){
+  for(;;){
+    if(window.cv instanceof Promise)window.cv=await window.cv;
+    if(window.cv&&window.cv.Mat)break;
+    await new Promise(r=>setTimeout(r,100));
+  }
+  ready=true;
+}
+startCamera();waitCV();requestAnimationFrame(loop);
+</script>
+<script async src="https://docs.opencv.org/4.10.0/opencv.js" onerror="cvError='Could not load OpenCV. Check your internet and reload.'"></script>
+</body>
+</html>
